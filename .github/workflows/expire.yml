@@ -1,0 +1,95 @@
+name: Expire download link
+
+# Expiry: 2026-12-23 00:00 UTC = 2026-12-23 03:00 Baghdad (UTC+3), 7 days after deploy.
+# Cron is UTC. It fires at 00:07, 01:07, 02:07 and 03:07 on Dec 23 (extra runs in case GitHub
+# drops or delays one). The date check below makes any run before EXPIRES a no-op.
+on:
+  schedule:
+    - cron: "7 0-3 23 12 *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "expire = replace the site with the expired page now; check = only report"
+        type: choice
+        options: [expire, check]
+        default: expire
+      branch:
+        description: "Branch to wipe (the Pages branch)"
+        default: main
+
+permissions:
+  contents: write   # force-push the orphan branch
+  pages: write      # ask Pages to rebuild right away
+  actions: write    # disable this workflow once done
+
+env:
+  EXPIRES: "2026-12-23T00:00:00Z"
+
+jobs:
+  expire:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide
+        id: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          now=$(date -u +%s); exp=$(date -u -d "$EXPIRES" +%s)
+          echo "now $(date -u +%FT%TZ), expires $EXPIRES, event $EVENT, mode ${MODE:-n/a}"
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$MODE" = "expire" ]; then go=true; else go=false; fi
+          elif [ "$now" -ge "$exp" ]; then go=true
+          else go=false; echo "Too early: nothing to do."
+          fi
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+
+      - name: Replace the branch with a single expired page
+        if: steps.gate.outputs.go == 'true'
+        env:
+          BRANCH: ${{ inputs.branch || 'main' }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir expired && cd expired
+          git init -q -b "$BRANCH"
+          cat > index.html <<'HTML'
+          <!doctype html>
+          <html lang="ar" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <meta name="robots" content="noindex, nofollow">
+          <title>انتهت صلاحية الرابط</title>
+          <style>
+            body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #1A2A44;
+                   color: #FAFAFA; font: 400 18px/1.8 Tahoma, "Segoe UI", sans-serif; text-align: center; padding: 24px; }
+            h1 { font-size: 28px; margin: 0 0 8px; }
+            p { color: #C3C8D0; margin: 0; }
+          </style>
+          </head>
+          <body>
+            <main>
+              <h1>انتهت صلاحية الرابط</h1>
+              <p>لم تعد الملفات متاحة للتنزيل.</p>
+            </main>
+          </body>
+          </html>
+          HTML
+          git add index.html
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Link expired"
+          git push --force "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH:$BRANCH"
+          echo "Force-pushed an orphan '$BRANCH' containing only index.html."
+
+      - name: Rebuild Pages now
+        if: steps.gate.outputs.go == 'true' && (inputs.branch || 'main') == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" || echo "Pages will rebuild from the push."
+
+      - name: Disable this workflow
+        if: steps.gate.outputs.go == 'true' && (inputs.branch || 'main') == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow disable expire.yml --repo "$GITHUB_REPOSITORY" || true
